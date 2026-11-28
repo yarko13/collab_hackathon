@@ -5,6 +5,3 @@
 .idea/
 .venv/
 __pycache__/
-data/raw/transactions.csv
-data/processed/*.parquet
-*.parquet
