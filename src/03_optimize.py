@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import json
 from pathlib import Path
 
@@ -41,10 +42,10 @@ def read_csv_auto(path: Path) -> pd.DataFrame:
 
 def first_existing(paths: list[Path], label: str) -> Path:
     for p in paths:
-        if p.exists():
+        if p.exists() and p.stat().st_size > 0:
             return p
     checked = "\n  - ".join(str(p) for p in paths)
-    raise FileNotFoundError(f"Не найден файл ({label}). Проверены пути:\n  - {checked}")
+    raise FileNotFoundError(f"Не найден непустой файл ({label}). Проверены пути:\n  - {checked}")
 
 
 def load_offers_log() -> pd.DataFrame:
@@ -74,7 +75,7 @@ def load_offers_log() -> pd.DataFrame:
 def load_monthly_2025(campaign_months: list[str]) -> pd.DataFrame:
     """Загружает помесячные траты 2025 года из готовой витрины или очищенных транзакций."""
     agg_path = PROC_DIR / "monthly_user_cat_agg.parquet"
-    if agg_path.exists():
+    if agg_path.exists() and agg_path.stat().st_size > 0:
         df = pd.read_parquet(agg_path)
         month_col = next((c for c in ("ym", "year_month", "month") if c in df.columns), None)
         spend_col = next((c for c in ("spend_rub", "amount_rub", "spend") if c in df.columns), None)
@@ -215,22 +216,31 @@ def fit_ml_uplift(
     return uplift_df, model_name
 
 
-def optimize_mckp_v2(
+def optimize_mckp_v3(
     uplift_df: pd.DataFrame,
     segments_df: pd.DataFrame,
     rules: dict,
     budget_limit: float,
+    objective: str = "turnover",
 ) -> pd.DataFrame:
     """
-    Оптимизатор ставок по сегментам под целевую метрику Score:
-      Score = m_c * delta_turnover - (1 - lambda) * client_cashback
-    Ограничения: до max_cats (3) категорий на сегмент, суммарный номинальный бюджет <= budget_limit.
-    Алгоритм:
-      1) Фильтрация кандидатов по целевой метрике score > 0 (а не expected_profit > 0).
-      2) Жадный старт по score / budget_cost + апгрейды ставок.
-      3) Локальный поиск (замены категорий и доапгрейды ставок), чтобы задействовать
-         свободный бюджет в пользу более высокого абсолютного Score.
+    Оптимизатор ставок по сегментам с фокусом на рост совершаемых покупок (delta_turnover)
+    в рамках лимита бюджета (без ограничения на неотрицательную прибыль).
+
+    Режимы objective:
+      - 'turnover' (по умолчанию): максимизирует прирост покупок delta_turnover (₽).
+      - 'profit': максимизирует чистую прибыль банка expected_profit (₽).
+      - 'score': максимизирует официальный Score с учётом lambda = 0.3.
     """
+    obj_col_map = {
+        "turnover": "delta_turnover",
+        "profit": "expected_profit",
+        "score": "score",
+    }
+    if objective not in obj_col_map:
+        raise ValueError(f"Неизвестный режим objective='{objective}'. Доступны: {list(obj_col_map)}")
+    target_col = obj_col_map[objective]
+
     horizon = float(rules.get("evaluation_horizon_months", 3))
     max_cats = int(rules.get("max_categories_per_client_month", 3))
     lam = float(rules.get("lambda_client_value_weight", 0.3))
@@ -239,40 +249,41 @@ def optimize_mckp_v2(
     df = uplift_df.copy()
     df = df[df["rate_pct"] <= df["r_max_pct"]].copy()
 
-    # Бизнес-правки Аналитика: исключаем спящих (0) и низкую маржу в сегменте 4
+    # Бизнес-правила: не тратим бюджет на спящих (0) и низкую маржу в сегменте 4
     df = df[df["segment_id"] != 0].copy()
     df = df[~((df["segment_id"] == 4) & (df["m_c"] < 0.025))].copy()
 
     df["spend_3m"] = df["total_s0"] * horizon
     df["r_frac"] = df["rate_pct"] / 100.0
     df["budget_cost"] = df["spend_3m"] * df["r_frac"]
-    df["expected_profit"] = df["spend_3m"] * (df["uplift"] * df["m_c"] - df["r_frac"] * (1.0 + df["uplift"]))
+    df["delta_turnover"] = df["spend_3m"] * df["uplift"]
     df["client_cashback"] = df["spend_3m"] * (1.0 + df["uplift"]) * df["r_frac"]
+    df["expected_profit"] = df["delta_turnover"] * df["m_c"] - df["client_cashback"]
     df["score"] = df["expected_profit"] + lam * df["client_cashback"]
     df["segment"] = df["segment_id"].map(seg_names).fillna("Сегмент " + df["segment_id"].astype(str))
     df["category"] = df["name"]
 
-    # ИСПРАВЛЕНИЕ 1: строго положительная прибыль банка + положительный Score
-    df = df[(df["expected_profit"] > 0) & (df["score"] > 0) & (df["budget_cost"] > 0)].copy()
+    # Оставляем все варианты с положительным приростом покупок в рамках бюджета (прибыль может уходить в минус)
+    df = df[(df["delta_turnover"] > 0) & (df["budget_cost"] > 0)].copy()
 
-    # Для каждой пары (segment_id, category_id) строим Парето-цепочку по (budget_cost, score)
+    # Для каждой пары (segment_id, category_id) строим Парето-цепочку по (budget_cost, target_col)
     pair_chains: dict[tuple[int, int], list[dict]] = {}
     for (seg_id, cat_id), grp in df.groupby(["segment_id", "category_id"]):
         grp = grp.sort_values("budget_cost")
         chain = []
-        best_score = -1.0
+        best_val = -1.0
         for _, r in grp.iterrows():
-            if r["score"] > best_score:
+            if float(r[target_col]) > best_val:
                 chain.append(r.to_dict())
-                best_score = float(r["score"])
+                best_val = float(r[target_col])
         if chain:
             pair_chains[(int(seg_id), int(cat_id))] = chain
 
-    # Шаг 1: Жадный старт по отдаче на рубль (score / budget_cost)
+    # Шаг 1: Жадный старт по максимальному приросту целевой метрики на 1 рубль бюджета
     start_cands = []
     for key, chain in pair_chains.items():
         item = dict(chain[0])
-        item["eff"] = item["score"] / item["budget_cost"]
+        item["eff"] = item[target_col] / item["budget_cost"]
         start_cands.append(item)
 
     start_cands.sort(key=lambda x: x["eff"], reverse=True)
@@ -292,7 +303,7 @@ def optimize_mckp_v2(
         used_budget += item["budget_cost"]
 
     def upgrade_rates_loop() -> bool:
-        """Повышает ставки уже выбранных категорий, пока есть бюджет и растёт Score."""
+        """Повышает ставки в выбранных категориях, пока растёт целевая метрика и есть бюджет."""
         nonlocal used_budget
         any_upgraded = False
         while True:
@@ -305,12 +316,12 @@ def optimize_mckp_v2(
                     cur = chain[idx]
                     nxt = chain[nxt_idx]
                     d_budget = nxt["budget_cost"] - cur["budget_cost"]
-                    d_score = nxt["score"] - cur["score"]
-                    if d_budget <= 0 or d_score <= 0:
+                    d_val = nxt[target_col] - cur[target_col]
+                    if d_budget <= 0 or d_val <= 0:
                         continue
                     if used_budget + d_budget > budget_limit:
                         continue
-                    marginal = d_score / d_budget
+                    marginal = d_val / d_budget
                     if marginal > best_marginal:
                         best_marginal = marginal
                         best_upgrade = (key, nxt_idx, d_budget)
@@ -323,11 +334,10 @@ def optimize_mckp_v2(
             any_upgraded = True
         return any_upgraded
 
-    # Шаг 2: Первый проход апгрейда ставок
+    # Шаг 2: Апгрейд ставок внутри выбранных категорий
     upgrade_rates_loop()
 
-    # ИСПРАВЛЕНИЕ 2: Локальный поиск — заменяем «мелкие» категории на более доходные по абсолютному Score,
-    # пока свободный бюджет позволяет увеличить итоговый Score
+    # Шаг 3: Локальный поиск (замены категорий ради большего прироста покупок в рамках бюджета)
     for _ in range(100):
         best_swap = None
         best_gain = 1e-6
@@ -348,7 +358,7 @@ def optimize_mckp_v2(
                 for new_idx, cand in enumerate(chain):
                     if cand["budget_cost"] > rem_budget:
                         continue
-                    gain = cand["score"] - old_item["score"]
+                    gain = cand[target_col] - old_item[target_col]
                     if gain > best_gain:
                         best_gain = gain
                         best_swap = (old_key, new_key, new_idx, old_item["budget_cost"], cand["budget_cost"])
@@ -369,10 +379,12 @@ def optimize_mckp_v2(
     rows = [pair_chains[key][idx] for key, idx in chosen.items()]
     res = pd.DataFrame(rows)
     res["budget_cost"] = res["budget_cost"].round(2)
+    res["delta_turnover"] = res["delta_turnover"].round(2)
     res["expected_profit"] = res["expected_profit"].round(2)
     res["score"] = res["score"].round(2)
     res["uplift_pct"] = (res["uplift"] * 100.0).round(2)
-    res = res.sort_values(["segment_id", "score"], ascending=[True, False]).reset_index(drop=True)
+    res["turnover_per_rub"] = (res["delta_turnover"] / res["budget_cost"]).round(2)
+    res = res.sort_values(["segment_id", target_col], ascending=[True, False]).reset_index(drop=True)
     return res[
         [
             "segment_id",
@@ -381,22 +393,38 @@ def optimize_mckp_v2(
             "category",
             "rate_pct",
             "budget_cost",
+            "delta_turnover",
             "expected_profit",
             "score",
             "uplift_pct",
+            "turnover_per_rub",
         ]
     ]
 
 
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="ML-оценка отклика 2025 и оптимизация кешбэка по сегментам"
+    )
+    parser.add_argument(
+        "--objective",
+        choices=("turnover", "profit", "score"),
+        default="turnover",
+        help="Целевая функция: turnover (рост покупок, по умолчанию), profit (прибыль банка) или score",
+    )
+    return parser.parse_args()
+
+
 def main() -> None:
+    args = parse_args()
     OUT_DIR.mkdir(parents=True, exist_ok=True)
+
     rules = json.loads((RAW_DIR / "offer_rules.json").read_text(encoding="utf-8"))
     budget_summary_path = first_existing(
         [CLEAN_DIR / "budget_summary.json", PROC_DIR / "budget_summary.json"],
         "budget_summary.json",
     )
     budget_summary = json.loads(budget_summary_path.read_text(encoding="utf-8"))
-    # Безопасный лимит (clean_budget_rub с запасом 0.1%, чтобы не вылететь из-за округления)
     safe_budget = float(budget_summary.get("clean_budget_rub", budget_summary["official_budget_rub"])) * 0.999
 
     categories_df = read_csv_auto(RAW_DIR / "categories.csv")
@@ -434,15 +462,15 @@ def main() -> None:
     uplift_df, model_name = fit_ml_uplift(segments_df, s0_df, offers_df, categories_df, rules)
     print(f"Модель: {model_name} | Оценено вариантов: {len(uplift_df)}")
 
-    print(f"\nОптимизация v2 (MCKP + Local Search, лимит={safe_budget:,.2f} ₽):")
-    dash_v2 = optimize_mckp_v2(uplift_df, segments_df, rules, safe_budget)
+    print(f"\nОптимизация v3 (цель={args.objective}, лимит={safe_budget:,.2f} ₽):")
+    dash_v3 = optimize_mckp_v3(uplift_df, segments_df, rules, safe_budget, objective=args.objective)
 
     dash_path = OUT_DIR / "dashboard_data.csv"
-    dash_v2.to_csv(dash_path, index=False, encoding="utf-8-sig")
+    dash_v3.to_csv(dash_path, index=False, encoding="utf-8-sig")
 
     sub_df = (
         segments_df[["user_id", "segment_id"]]
-        .merge(dash_v2[["segment_id", "category_id", "rate_pct"]], on="segment_id", how="inner")
+        .merge(dash_v3[["segment_id", "category_id", "rate_pct"]], on="segment_id", how="inner")
         [["user_id", "category_id", "rate_pct"]]
         .sort_values(["user_id", "category_id"])
         .reset_index(drop=True)
@@ -450,37 +478,42 @@ def main() -> None:
     sub_path = OUT_DIR / "submission.csv"
     sub_df.to_csv(sub_path, sep=";", index=False)
 
-    b_v2 = float(dash_v2["budget_cost"].sum())
-    p_v2 = float(dash_v2["expected_profit"].sum())
-    s_v2 = float(dash_v2["score"].sum())
-    roi_v2 = (s_v2 / b_v2 * 100.0) if b_v2 > 0 else 0.0
+    b_v3 = float(dash_v3["budget_cost"].sum())
+    t_v3 = float(dash_v3["delta_turnover"].sum())
+    p_v3 = float(dash_v3["expected_profit"].sum())
+    s_v3 = float(dash_v3["score"].sum())
+    roi_v3 = (p_v3 / b_v3 * 100.0) if b_v3 > 0 else 0.0
 
     metrics_cmp = pd.DataFrame([
         {
             "version": "Baseline v1",
             "budget_cost": BASELINE_V1_BUDGET,
+            "delta_turnover": np.nan,
             "expected_profit": BASELINE_V1_PROFIT,
-            "expected_score": BASELINE_V1_PROFIT,
+            "roi_pct": round(BASELINE_V1_PROFIT / BASELINE_V1_BUDGET * 100.0, 2),
             "budget_util_pct": round(BASELINE_V1_BUDGET / safe_budget * 100.0, 2),
         },
         {
-            "version": f"ML v2 ({model_name})",
-            "budget_cost": round(b_v2, 2),
-            "expected_profit": round(p_v2, 2),
-            "expected_score": round(s_v2, 2),
-            "budget_util_pct": round(b_v2 / safe_budget * 100.0, 2),
+            "version": f"ML v3 ({model_name}, {args.objective})",
+            "budget_cost": round(b_v3, 2),
+            "delta_turnover": round(t_v3, 2),
+            "expected_profit": round(p_v3, 2),
+            "roi_pct": round(roi_v3, 2),
+            "budget_util_pct": round(b_v3 / safe_budget * 100.0, 2),
         },
     ])
     metrics_cmp.to_csv(OUT_DIR / "model_comparison.csv", index=False)
 
-    print(f"\n[OK] Сохранено: {dash_path} ({len(dash_v2)} строк)")
+    print(f"\n[OK] Сохранено: {dash_path} ({len(dash_v3)} строк)")
     print(f"[OK] Сохранено: {sub_path} ({len(sub_df):,} строк, sep=';')")
     print(f"[OK] Сохранено: {OUT_DIR / 'model_comparison.csv'}")
-    print("\nСравнение (Baseline v1 -> ML v2):")
+    print("\nСравнение (Baseline v1 -> ML v3):")
     print(metrics_cmp.to_string(index=False))
-    print(f"\nИтоговый расход бюджета: {b_v2:,.2f} ₽ / {safe_budget:,.2f} ₽ ({b_v2 / safe_budget * 100:.1f}%)")
-    print(f"Ожидаемый Score (с lambda=0.3): {s_v2:,.2f} ₽ | Чистая прибыль: {p_v2:,.2f} ₽\n")
-    print(dash_v2.to_string(index=False))
+    print(f"\nИтоговый расход бюджета    : {b_v3:,.2f} ₽ / {safe_budget:,.2f} ₽ ({b_v3 / safe_budget * 100:.1f}%)")
+    print(f"Прирост покупок (оборот)   : +{t_v3:,.2f} ₽ ({t_v3 / b_v3:.2f} ₽ оборота на 1 ₽ бюджета)")
+    print(f"Чистая прибыль банка       : {p_v3:+,.2f} ₽ (ROI: {roi_v3:.1f}%)")
+    print(f"Ожидаемый Score (lambda=0.3): {s_v3:,.2f} ₽\n")
+    print(dash_v3.to_string(index=False))
 
 
 if __name__ == "__main__":

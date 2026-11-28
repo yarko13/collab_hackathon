@@ -1,369 +1,455 @@
+from __future__ import annotations
+
 import json
-import re
 from pathlib import Path
+
+import numpy as np
 import pandas as pd
 import plotly.express as px
+import plotly.graph_objects as go
 import streamlit as st
 
-st.set_page_config(page_title="Оптимизация кешбэка", layout="wide")
+st.set_page_config(
+    page_title="Персонализация кешбэка — Рост покупок и оборота",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
 
-TOTAL_BUDGET_LIMIT = 383128.15
-
-PROFILE_COL_ALIASES = {
-    "segment_id": "segment",
-    "cluster": "segment",
-    "monthly_spend_mean": "avg_monthly_spend",
-    "monthly_spend_median": "avg_monthly_spend",
-    "monthly_spend": "avg_monthly_spend",
-    "avg_spend": "avg_monthly_spend",
-    "mean_spend": "avg_monthly_spend",
-    "avg_check_median": "avg_check",
-    "avg_check_mean": "avg_check",
-    "tx_per_month_median": "tx_per_month",
-    "tx_per_month_mean": "tx_per_month",
-    "top1_category": "top_category",
-}
-
-OFFERS_COL_ALIASES = {
-    "segment_id": "segment",
-    "cluster": "segment",
-    "category_name": "category",
-    "category_id": "category",
-    "rate": "rate_pct",
-    "cashback_rate": "rate_pct",
-    "cashback_pct": "rate_pct",
-    "cost": "budget_cost",
-    "budget": "budget_cost",
-    "cashback_cost": "budget_cost",
-    "profit": "expected_profit",
-    "net_profit": "expected_profit",
-    "expected_uplift": "expected_profit",
-}
-
-
-def find_file(filename: str) -> Path | None:
-    for candidate in (
-        Path("data/output") / filename,
-        Path("data") / filename,
-        Path(filename),
-    ):
-        if candidate.exists():
-            return candidate
-    return None
-
-
-def read_csv_smart(path: Path) -> pd.DataFrame:
-    first_line = path.read_text(encoding="utf-8-sig").splitlines()[0]
-    sep = ";" if first_line.count(";") > first_line.count(",") else ","
-    df = pd.read_csv(path, sep=sep, encoding="utf-8-sig")
-    df.columns = [c.strip() for c in df.columns]
-    return df
-
-
-def load_segment_names() -> tuple[dict[str, str], Path | None]:
-    path = find_file("segment_names.json")
-    if not path:
-        return {}, None
-    raw = json.loads(path.read_text(encoding="utf-8-sig"))
-
-    if isinstance(raw, list):
-        result = {}
-        for item in raw:
-            if isinstance(item, dict):
-                k = item.get("segment_id", item.get("id", item.get("segment")))
-                v = item.get("name", item.get("segment_name", item.get("title")))
-                if k is not None and v:
-                    result[str(k).strip()] = str(v)
-        return result, path
-
-    if isinstance(raw, dict):
-        if len(raw) == 1 and isinstance(next(iter(raw.values())), dict):
-            first_val = next(iter(raw.values()))
-            if "name" not in first_val:
-                raw = first_val
-
-        result = {}
-        for k, v in raw.items():
-            name = (
-                v.get("name", v.get("segment_name", v.get("title", str(v))))
-                if isinstance(v, dict)
-                else str(v)
-            )
-            k_str = str(k).strip()
-            result[k_str] = name
-            digits = re.search(r"\d+", k_str)
-            if digits:
-                result.setdefault(digits.group(0), name)
-        return result, path
-
-    return {}, path
-
-
-def apply_segment_names(df: pd.DataFrame, names: dict[str, str]) -> pd.DataFrame:
-    df = df.copy()
-    df["segment"] = df["segment"].astype(str).str.replace(r"\.0$", "", regex=True).str.strip()
-
-    def map_name(val: str) -> str:
-        if val in names:
-            return names[val]
-        digits = re.search(r"\d+", val)
-        if digits and digits.group(0) in names:
-            return names[digits.group(0)]
-        return f"Сегмент {val}" if val.isdigit() else val
-
-    df["segment"] = df["segment"].map(map_name)
-    return df
-
-
-def rename_safe(df: pd.DataFrame, aliases: dict[str, str]) -> pd.DataFrame:
-    rename_map = {k: v for k, v in aliases.items() if k in df.columns and v not in df.columns}
-    return df.rename(columns=rename_map)
+BASE_DIR = Path(__file__).resolve().parent
+OUT_DIR = BASE_DIR / "data" / "output"
 
 
 @st.cache_data
-def load_profiles_data(path_str: str, file_mtime: float, names: dict[str, str]) -> pd.DataFrame:
-    df = read_csv_smart(Path(path_str))
-    for name_col in ("segment_name", "name", "cluster_name"):
-        if name_col in df.columns and "segment" not in df.columns:
-            df["segment"] = df[name_col].astype(str)
-            break
-    df = rename_safe(df, PROFILE_COL_ALIASES)
+def load_data() -> tuple[pd.DataFrame, pd.DataFrame, dict | None, pd.DataFrame | None]:
+    dash_path = OUT_DIR / "dashboard_data.csv"
+    prof_path = OUT_DIR / "segments_profile.csv"
+    val_path = OUT_DIR / "validation_report.json"
+    cmp_path = OUT_DIR / "model_comparison.csv"
 
-    if "avg_monthly_spend" not in df.columns and {"total_spend_2024_rub", "users_count"}.issubset(df.columns):
-        df["avg_monthly_spend"] = df["total_spend_2024_rub"] / df["users_count"] / 12
+    if not dash_path.exists():
+        st.error(f"Не найден файл {dash_path}. Сначала запустите python main.py")
+        st.stop()
 
-    return apply_segment_names(df, names)
+    dash = pd.read_csv(dash_path)
+    prof = pd.read_csv(prof_path) if prof_path.exists() else pd.DataFrame()
+    val = json.loads(val_path.read_text(encoding="utf-8")) if val_path.exists() else None
+    cmp_df = pd.read_csv(cmp_path) if cmp_path.exists() else None
+
+    # Гарантируем расчёт всех метрик оборота и количества покупок
+    rate_frac = (dash["rate_pct"] / 100.0).replace(0, np.nan)
+    dash["base_spend_3m"] = (dash["budget_cost"] / rate_frac).fillna(0.0)
+
+    if "delta_turnover" not in dash.columns:
+        if "uplift_pct" in dash.columns:
+            dash["delta_turnover"] = dash["base_spend_3m"] * (dash["uplift_pct"] / 100.0)
+        else:
+            dash["delta_turnover"] = 0.0
+
+    dash["new_spend_3m"] = dash["base_spend_3m"] + dash["delta_turnover"]
+
+    if "uplift_pct" not in dash.columns:
+        dash["uplift_pct"] = np.where(
+            dash["base_spend_3m"] > 0,
+            (dash["delta_turnover"] / dash["base_spend_3m"]) * 100.0,
+            0.0,
+        )
+
+    if "turnover_per_rub" not in dash.columns:
+        dash["turnover_per_rub"] = np.where(
+            dash["budget_cost"] > 0,
+            dash["delta_turnover"] / dash["budget_cost"],
+            0.0,
+        )
+
+    # Подтягиваем средний чек и число клиентов из профиля сегментов для оценки доп. покупок (транзакций)
+    if not prof.empty and "segment_id" in prof.columns:
+        merge_cols = [c for c in ("segment_id", "users_count", "avg_check_median", "tx_per_month_median") if c in prof.columns]
+        dash = dash.merge(prof[merge_cols], on="segment_id", how="left")
+        avg_chk = dash["avg_check_median"].replace(0, np.nan)
+        dash["base_tx_3m"] = (dash["base_spend_3m"] / avg_chk).fillna(0.0)
+        dash["extra_tx_3m"] = (dash["delta_turnover"] / avg_chk).fillna(0.0)
+        dash["new_tx_3m"] = dash["base_tx_3m"] + dash["extra_tx_3m"]
+    else:
+        dash["users_count"] = 0
+        dash["avg_check_median"] = 0.0
+        dash["base_tx_3m"] = 0.0
+        dash["extra_tx_3m"] = 0.0
+        dash["new_tx_3m"] = 0.0
+
+    return dash, prof, val, cmp_df
 
 
-@st.cache_data
-def load_dashboard_data(path_str: str, file_mtime: float, names: dict[str, str]) -> pd.DataFrame:
-    df = read_csv_smart(Path(path_str))
-    df = rename_safe(df, OFFERS_COL_ALIASES)
-    return apply_segment_names(df, names)
+dash_df, prof_df, val_report, cmp_df = load_data()
 
+# --- Сайдбар с фильтрами ---
+st.sidebar.header("Фильтры дашборда")
 
-def fmt_rub(val: float) -> str:
-    return f"{val:,.0f} ₽".replace(",", " ")
+all_segments = sorted(dash_df["segment"].dropna().unique().tolist())
+selected_segments = st.sidebar.multiselect(
+    "Сегменты клиентов",
+    options=all_segments,
+    default=all_segments,
+)
 
+all_categories = sorted(dash_df["category"].dropna().unique().tolist())
+selected_categories = st.sidebar.multiselect(
+    "Категории покупок",
+    options=all_categories,
+    default=all_categories,
+)
 
-# === ЗАГРУЗКА ДАННЫХ ===
-segment_names, names_path = load_segment_names()
-profiles_path = find_file("segments_profile.csv")
-offers_path = find_file("dashboard_data.csv")
-
-if not profiles_path or not offers_path:
-    st.error(
-        f"Не найдены файлы. Профили: `{profiles_path}` | Предложения: `{offers_path}`. "
-        "Проверь папку `data/output/` и запускай streamlit из корня проекта."
-    )
+if not selected_segments or not selected_categories:
+    st.warning("Выберите хотя бы один сегмент и одну категорию в фильтрах слева.")
     st.stop()
 
-df_profiles = load_profiles_data(str(profiles_path), profiles_path.stat().st_mtime, segment_names)
-df_offers = load_dashboard_data(str(offers_path), offers_path.stat().st_mtime, segment_names)
+filtered = dash_df[
+    dash_df["segment"].isin(selected_segments)
+    & dash_df["category"].isin(selected_categories)
+].copy()
 
-# === ШАПКА ===
-st.title("Дашборд программы кешбэка (Q4 2025)")
+if filtered.empty:
+    st.warning("Для выбранной комбинации сегментов и категорий нет назначенных предложений.")
+    st.stop()
+
+# --- Заголовок ---
+st.title("Персонализация кешбэка: рост покупок и оборота")
 st.caption(
-    f"Профили: **{profiles_path.name}** | Предложения: **{offers_path.name}** | "
-    f"Названия сегментов: **{names_path.name if names_path else 'из CSV'}**"
+    "Оптимизация категорий и ставок по сегментам на 4 квартал 2025 (окт–дек) "
+    "с фокусом на максимальный прирост количества покупок и оборота в рамках бюджета."
 )
 
-# === САЙДБАР С ФИЛЬТРАМИ ===
-st.sidebar.header("Фильтры")
-all_segments = sorted(
-    set(df_profiles["segment"].dropna().unique()) | set(df_offers["segment"].dropna().unique())
+# --- Верхний ряд KPI ---
+total_base_spend = float(filtered["base_spend_3m"].sum())
+total_delta_turnover = float(filtered["delta_turnover"].sum())
+total_new_spend = float(filtered["new_spend_3m"].sum())
+total_budget = float(filtered["budget_cost"].sum())
+total_extra_tx = float(filtered["extra_tx_3m"].sum())
+total_base_tx = float(filtered["base_tx_3m"].sum())
+weighted_uplift_pct = (total_delta_turnover / total_base_spend * 100.0) if total_base_spend > 0 else 0.0
+turnover_per_rub = (total_delta_turnover / total_budget) if total_budget > 0 else 0.0
+
+budget_limit = 383128.15
+if val_report and "summary" in val_report:
+    budget_limit = float(val_report["summary"].get("budget_limit_rub", budget_limit))
+budget_util_pct = (total_budget / budget_limit * 100.0) if budget_limit > 0 else 0.0
+
+k1, k2, k3, k4 = st.columns(4)
+k1.metric(
+    "Прирост оборота (3 мес.)",
+    f"+{total_delta_turnover:,.0f} ₽",
+    f"+{weighted_uplift_pct:.1f}% к базовому обороту",
 )
-all_categories = sorted(df_offers["category"].dropna().unique().tolist()) if "category" in df_offers.columns else []
+k2.metric(
+    "Доп. покупок (оценка)",
+    f"+{total_extra_tx:,.0f} шт.",
+    f"с {total_base_tx:,.0f} до {total_base_tx + total_extra_tx:,.0f} покупок",
+)
+k3.metric(
+    "Отдача на 1 ₽ бюджета",
+    f"{turnover_per_rub:.2f} ₽",
+    "новых покупок на каждый 1 ₽ кешбэка",
+)
+k4.metric(
+    "Бюджет (выборка / лимит)",
+    f"{total_budget:,.0f} ₽",
+    f"{budget_util_pct:.1f}% от лимита {budget_limit:,.0f} ₽",
+)
 
-selected_segments = st.sidebar.multiselect("Сегменты", all_segments, default=all_segments)
-selected_categories = st.sidebar.multiselect("Категории кешбэка", all_categories, default=all_categories)
+st.divider()
 
-filtered_offers = df_offers[df_offers["segment"].isin(selected_segments)]
-if "category" in filtered_offers.columns:
-    filtered_offers = filtered_offers[filtered_offers["category"].isin(selected_categories)]
-filtered_profiles = df_profiles[df_profiles["segment"].isin(selected_segments)]
+# --- Вкладки ---
+tab_growth, tab_matrix, tab_segments, tab_validation = st.tabs([
+    "Рост покупок и оборота",
+    "Ставки и бюджет",
+    "Портреты сегментов",
+    "Валидация и правила",
+])
 
-# === ВКЛАДКИ ===
-tab1, tab2 = st.tabs(["Предложения и бюджет", "Портрет сегментов"])
+# === ВКЛАДКА 1: РОСТ ПОКУПОК И ОБОРОТА ===
+with tab_growth:
+    col1, col2 = st.columns(2)
 
-with tab1:
-    required_offers = {"segment", "category", "rate_pct", "budget_cost", "expected_profit"}
-    missing_offers = required_offers - set(filtered_offers.columns)
-    if missing_offers:
-        st.error(f"В dashboard_data.csv не хватает колонок: {missing_offers}. Найдены: {list(filtered_offers.columns)}")
-    elif filtered_offers.empty:
-        st.warning("По выбранным фильтрам нет данных. Выберите хотя бы один сегмент и категорию.")
-    else:
-        total_cost = filtered_offers["budget_cost"].sum()
-        total_profit = filtered_offers["expected_profit"].sum()
-        budget_share = (total_cost / TOTAL_BUDGET_LIMIT) if TOTAL_BUDGET_LIMIT > 0 else 0
-        roi = (total_profit / total_cost) if total_cost > 0 else 0
-
-        c1, c2, c3, c4 = st.columns(4)
-        c1.metric("Затраты на кешбэк", fmt_rub(total_cost), f"{budget_share * 100:.1f}% от лимита")
-        c2.metric("Лимит бюджета (0,25%)", fmt_rub(TOTAL_BUDGET_LIMIT), f"Остаток: {fmt_rub(TOTAL_BUDGET_LIMIT - total_cost)}")
-        c3.metric("Ожидаемый прирост прибыли", fmt_rub(total_profit))
-        c4.metric("ROI программы", f"{roi:.2f}x")
-
-        st.progress(min(budget_share, 1.0), text=f"Использование бюджета: {budget_share * 100:.1f}%")
-        if total_cost > TOTAL_BUDGET_LIMIT:
-            st.error("Внимание: затраты превышают лимит бюджета 0,25%!")
-
-        st.divider()
-
-        col_left, col_right = st.columns(2)
-        with col_left:
-            fig_cost = px.bar(
-                filtered_offers,
-                x="segment",
-                y="budget_cost",
-                color="category",
-                title="Распределение бюджета по сегментам и категориям",
-                labels={"segment": "Сегмент", "budget_cost": "Бюджет (₽)", "category": "Категория"},
+    # График 1: До и После по обороту в разрезе сегментов
+    with col1:
+        seg_agg = (
+            filtered.groupby("segment", as_index=False)
+            .agg(
+                base_spend_3m=("base_spend_3m", "sum"),
+                new_spend_3m=("new_spend_3m", "sum"),
+                delta_turnover=("delta_turnover", "sum"),
+                extra_tx_3m=("extra_tx_3m", "sum"),
+                base_tx_3m=("base_tx_3m", "sum"),
+                budget_cost=("budget_cost", "sum"),
             )
-            st.plotly_chart(fig_cost, use_container_width=True)
-
-        with col_right:
-            fig_profit = px.bar(
-                filtered_offers,
-                x="segment",
-                y="expected_profit",
-                color="category",
-                title="Ожидаемая прибыль по сегментам",
-                labels={"segment": "Сегмент", "expected_profit": "Прибыль (₽)", "category": "Категория"},
-            )
-            st.plotly_chart(fig_profit, use_container_width=True)
-
-        st.subheader("Назначенные ставки по сегментам")
-        st.dataframe(
-            filtered_offers.rename(columns={
-                "segment": "Сегмент",
-                "category": "Категория",
-                "rate_pct": "Ставка (%)",
-                "budget_cost": "Бюджет (₽)",
-                "expected_profit": "Ожидаемая прибыль (₽)",
-            }),
-            use_container_width=True,
-            hide_index=True,
+            .sort_values("delta_turnover", ascending=False)
+        )
+        seg_agg["uplift_pct"] = np.where(
+            seg_agg["base_spend_3m"] > 0,
+            seg_agg["delta_turnover"] / seg_agg["base_spend_3m"] * 100.0,
+            0.0,
         )
 
-with tab2:
-    if filtered_profiles.empty:
-        st.warning("Выберите хотя бы один сегмент в фильтрах слева.")
-    else:
-        required_prof = {"segment", "users_count", "avg_monthly_spend"}
-        missing_prof = required_prof - set(filtered_profiles.columns)
-        if missing_prof:
-            st.error(
-                f"В segments_profile.csv не хватает колонок: {missing_prof}. "
-                f"Найдены: {list(filtered_profiles.columns)}"
+        fig_before_after = go.Figure()
+        fig_before_after.add_trace(
+            go.Bar(
+                name="Базовый оборот (без кешбэка)",
+                x=seg_agg["segment"],
+                y=seg_agg["base_spend_3m"],
+                marker_color="#94A3B8",
+                text=seg_agg["base_spend_3m"].map(lambda v: f"{v/1e6:.2f}M"),
+                textposition="auto",
             )
-            st.stop()
-        total_users = int(filtered_profiles["users_count"].sum())
-        weighted_spend = (
-            (filtered_profiles["avg_monthly_spend"] * filtered_profiles["users_count"]).sum() / total_users
-            if total_users > 0 else 0
         )
-
-        p1, p2, p3, p4 = st.columns(4)
-        p1.metric("Клиентов в выборке", f"{total_users:,}".replace(",", " "))
-        if "total_spend_2024_rub" in filtered_profiles.columns:
-            p2.metric("Оборот 2024", fmt_rub(filtered_profiles["total_spend_2024_rub"].sum()))
-        else:
-            p2.metric("Сегментов выбрано", str(len(filtered_profiles)))
-        p3.metric("Средние траты / мес", fmt_rub(weighted_spend))
-        p4.metric("Медианный чек", fmt_rub(filtered_profiles["avg_check"].median()))
-
-        st.divider()
-
-        col_a, col_b = st.columns(2)
-        with col_a:
-            if {"users_share_pct", "spend_share_of_bank_pct"}.issubset(filtered_profiles.columns):
-                share_df = filtered_profiles.melt(
-                    id_vars="segment",
-                    value_vars=["users_share_pct", "spend_share_of_bank_pct"],
-                    var_name="Метрика",
-                    value_name="Доля (%)",
-                )
-                share_df["Метрика"] = share_df["Метрика"].map({
-                    "users_share_pct": "Доля клиентов (%)",
-                    "spend_share_of_bank_pct": "Доля оборота банка (%)",
-                })
-                fig_shares = px.bar(
-                    share_df,
-                    x="segment",
-                    y="Доля (%)",
-                    color="Метрика",
-                    barmode="group",
-                    text_auto=".1f",
-                    title="Доля клиентов vs Доля оборота банка",
-                    labels={"segment": "Сегмент"},
-                )
-                st.plotly_chart(fig_shares, use_container_width=True)
-            else:
-                fig_users = px.pie(
-                    filtered_profiles,
-                    names="segment",
-                    values="users_count",
-                    title="Доля клиентов по сегментам",
-                    hole=0.4,
-                )
-                st.plotly_chart(fig_users, use_container_width=True)
-
-        with col_b:
-            fig_spend = px.bar(
-                filtered_profiles,
-                x="segment",
-                y="avg_monthly_spend",
-                text_auto=".2s",
-                title="Средние траты клиента в месяц (₽)",
-                labels={"segment": "Сегмент", "avg_monthly_spend": "Траты / мес (₽)"},
-                hover_data=[
-                    c for c in ["monthly_spend_median", "avg_check", "top_category"]
-                    if c in filtered_profiles.columns
+        fig_before_after.add_trace(
+            go.Bar(
+                name="Оборот с кешбэком (прогноз)",
+                x=seg_agg["segment"],
+                y=seg_agg["new_spend_3m"],
+                marker_color="#10B981",
+                text=[
+                    f"{v/1e6:.2f}M (+{u:.0f}%)"
+                    for v, u in zip(seg_agg["new_spend_3m"], seg_agg["uplift_pct"])
                 ],
+                textposition="auto",
             )
+        )
+        fig_before_after.update_layout(
+            title="Оборот покупок по сегментам: ДО и ПОСЛЕ кешбэка (3 мес.)",
+            barmode="group",
+            yaxis_title="Оборот, ₽",
+            xaxis_title="",
+            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+            height=430,
+        )
+        st.plotly_chart(fig_before_after, use_container_width=True)
+
+    # График 2: Доп. количество покупок (транзакций) по сегментам
+    with col2:
+        seg_tx = seg_agg.sort_values("extra_tx_3m", ascending=True)
+        fig_tx = px.bar(
+            seg_tx,
+            x="extra_tx_3m",
+            y="segment",
+            orientation="h",
+            color="extra_tx_3m",
+            color_continuous_scale="Teal",
+            text=seg_tx["extra_tx_3m"].map(lambda v: f"+{v:,.0f} покупок"),
+            title="Оценка прироста количества покупок (транзакций за 3 мес.)",
+            labels={"extra_tx_3m": "Дополнительные покупки, шт.", "segment": ""},
+            height=430,
+        )
+        fig_tx.update_layout(coloraxis_showscale=False)
+        fig_tx.update_traces(textposition="outside", cliponaxis=False)
+        st.plotly_chart(fig_tx, use_container_width=True)
+
+    col3, col4 = st.columns(2)
+
+    # График 3: Прирост оборота по категориям
+    with col3:
+        cat_agg = (
+            filtered.groupby("category", as_index=False)
+            .agg(
+                delta_turnover=("delta_turnover", "sum"),
+                base_spend_3m=("base_spend_3m", "sum"),
+                budget_cost=("budget_cost", "sum"),
+                extra_tx_3m=("extra_tx_3m", "sum"),
+            )
+            .sort_values("delta_turnover", ascending=True)
+        )
+        cat_agg["uplift_pct"] = np.where(
+            cat_agg["base_spend_3m"] > 0,
+            cat_agg["delta_turnover"] / cat_agg["base_spend_3m"] * 100.0,
+            0.0,
+        )
+        fig_cat = px.bar(
+            cat_agg,
+            x="delta_turnover",
+            y="category",
+            orientation="h",
+            color="uplift_pct",
+            color_continuous_scale="Viridis",
+            text=[
+                f"+{v/1e6:.2f}M ₽ (+{u:.0f}%)"
+                for v, u in zip(cat_agg["delta_turnover"], cat_agg["uplift_pct"])
+            ],
+            title="Прирост оборота по категориям и средний Uplift (%)",
+            labels={
+                "delta_turnover": "Прирост оборота, ₽",
+                "category": "",
+                "uplift_pct": "Uplift, %",
+            },
+            height=430,
+        )
+        fig_cat.update_traces(textposition="outside", cliponaxis=False)
+        st.plotly_chart(fig_cat, use_container_width=True)
+
+    # График 4: Пузырьковая диаграмма эффективности (Бюджет vs Прирост покупок)
+    with col4:
+        fig_bubble = px.scatter(
+            filtered,
+            x="budget_cost",
+            y="delta_turnover",
+            size="uplift_pct",
+            color="segment",
+            hover_name="category",
+            hover_data={
+                "rate_pct": True,
+                "uplift_pct": ":.1f",
+                "turnover_per_rub": ":.2f",
+                "extra_tx_3m": ":,.0f",
+                "budget_cost": ":,.0f",
+                "delta_turnover": ":,.0f",
+            },
+            title="Эффективность предложений: Бюджет vs Прирост оборота (размер = Uplift %)",
+            labels={
+                "budget_cost": "Расход бюджета, ₽",
+                "delta_turnover": "Прирост оборота, ₽",
+                "segment": "Сегмент",
+                "rate_pct": "Ставка, %",
+                "uplift_pct": "Uplift, %",
+                "turnover_per_rub": "₽ оборота на 1 ₽ бюджета",
+                "extra_tx_3m": "Доп. покупок, шт.",
+            },
+            height=430,
+        )
+        st.plotly_chart(fig_bubble, use_container_width=True)
+
+# === ВКЛАДКА 2: СТАВКИ И БЮДЖЕТ ===
+with tab_matrix:
+    m1, m2 = st.columns([1.3, 1.0])
+
+    with m1:
+        pivot_rates = filtered.pivot_table(
+            index="segment",
+            columns="category",
+            values="rate_pct",
+            aggfunc="max",
+            fill_value=0,
+        )
+        fig_heat = px.imshow(
+            pivot_rates,
+            text_auto=True,
+            aspect="auto",
+            color_continuous_scale="Blues",
+            title="Матрица назначенных ставок кешбэка (Сегмент x Категория, %)",
+            labels=dict(x="Категория", y="Сегмент", color="Ставка, %"),
+            height=400,
+        )
+        st.plotly_chart(fig_heat, use_container_width=True)
+
+    with m2:
+        bud_seg = filtered.groupby("segment", as_index=False)["budget_cost"].sum()
+        fig_pie = px.pie(
+            bud_seg,
+            names="segment",
+            values="budget_cost",
+            hole=0.45,
+            title="Распределение расчётного бюджета по сегментам",
+            height=400,
+        )
+        fig_pie.update_traces(textposition="inside", textinfo="percent+label")
+        st.plotly_chart(fig_pie, use_container_width=True)
+
+    st.subheader("Детальная таблица предложений")
+    display_cols = [
+        "segment_id",
+        "segment",
+        "category",
+        "rate_pct",
+        "budget_cost",
+        "delta_turnover",
+        "extra_tx_3m",
+        "uplift_pct",
+        "turnover_per_rub",
+    ]
+    display_cols = [c for c in display_cols if c in filtered.columns]
+    table_df = filtered[display_cols].sort_values(["segment_id", "delta_turnover"], ascending=[True, False]).copy()
+    st.dataframe(
+        table_df,
+        use_container_width=True,
+        hide_index=True,
+        column_config={
+            "segment_id": "ID",
+            "segment": "Сегмент",
+            "category": "Категория",
+            "rate_pct": st.column_config.NumberColumn("Ставка", format="%d%%"),
+            "budget_cost": st.column_config.NumberColumn("Бюджет, ₽", format="%,.0f ₽"),
+            "delta_turnover": st.column_config.NumberColumn("Прирост оборота, ₽", format="+%,.0f ₽"),
+            "extra_tx_3m": st.column_config.NumberColumn("Доп. покупки", format="+%,.0f шт."),
+            "uplift_pct": st.column_config.NumberColumn("Uplift", format="+%.1f%%"),
+            "turnover_per_rub": st.column_config.NumberColumn("Оборот / 1 ₽", format="%.2f ₽"),
+        },
+    )
+
+# === ВКЛАДКА 3: ПОРТРЕТЫ СЕГМЕНТОВ ===
+with tab_segments:
+    if prof_df.empty:
+        st.info("Файл data/output/segments_profile.csv не найден.")
+    else:
+        prof_active = prof_df[prof_df["segment_id"] != 0].copy()
+        p1, p2 = st.columns(2)
+        with p1:
+            fig_spend = px.bar(
+                prof_active,
+                x="segment_name",
+                y="monthly_spend_median",
+                color="avg_check_median",
+                color_continuous_scale="Mint",
+                text=prof_active["monthly_spend_median"].map(lambda v: f"{v:,.0f} ₽"),
+                title="Медианные траты в месяц и средний чек по сегментам (2024)",
+                labels={
+                    "segment_name": "",
+                    "monthly_spend_median": "Траты в месяц (медиана), ₽",
+                    "avg_check_median": "Ср. чек, ₽",
+                },
+                height=400,
+            )
+            fig_spend.update_traces(textposition="outside", cliponaxis=False)
             st.plotly_chart(fig_spend, use_container_width=True)
 
-        trait_cols = {
-            "online_share_pct": "Онлайн (%)",
-            "weekend_share_pct": "Выходные (%)",
-            "has_car_pct": "Есть авто (%)",
-            "has_children_pct": "Есть дети (%)",
-            "has_credit_card_pct": "Кредитка (%)",
-            "is_salary_client_pct": "Зарплатный (%)",
-            "is_capital_pct": "Столица (%)",
-        }
-        available_traits = [c for c in trait_cols if c in filtered_profiles.columns]
-        if available_traits:
-            heat_df = filtered_profiles.set_index("segment")[available_traits].rename(columns=trait_cols)
-            fig_heat = px.imshow(
-                heat_df,
-                text_auto=".0f",
-                aspect="auto",
-                color_continuous_scale="Blues",
-                title="Профиль сегментов: поведение и соцдем (%)",
+        with p2:
+            fig_freq = px.bar(
+                prof_active,
+                x="segment_name",
+                y="tx_per_month_median",
+                color="online_share_median",
+                color_continuous_scale="Purples",
+                text=prof_active["tx_per_month_median"].map(lambda v: f"{v:.1f} / мес"),
+                title="Частота покупок в месяц и доля онлайн-платежей",
+                labels={
+                    "segment_name": "",
+                    "tx_per_month_median": "Покупок в месяц (медиана)",
+                    "online_share_median": "Доля онлайн",
+                },
+                height=400,
             )
-            st.plotly_chart(fig_heat, use_container_width=True)
+            fig_freq.update_traces(textposition="outside", cliponaxis=False)
+            st.plotly_chart(fig_freq, use_container_width=True)
 
-        st.subheader("Сводный портрет сегментов")
-        summary_cols = {
-            "segment": "Сегмент",
-            "users_count": "Клиентов",
-            "users_share_pct": "Доля клиентов (%)",
-            "spend_share_of_bank_pct": "Доля оборота (%)",
-            "avg_monthly_spend": "Траты / мес (₽)",
-            "avg_check": "Чек медиана (₽)",
-            "tx_per_month": "Покупок / мес",
-            "age_median": "Возраст (мед.)",
-            "top3_categories": "Топ-3 категории",
-        }
-        cols_to_show = [c for c in summary_cols if c in filtered_profiles.columns]
-        st.dataframe(
-            filtered_profiles[cols_to_show].rename(columns=summary_cols),
-            use_container_width=True,
-            hide_index=True,
+        st.subheader("Полный профиль всех 6 сегментов (включая спящих)")
+        st.dataframe(prof_df, use_container_width=True, hide_index=True)
+
+# === ВКЛАДКА 4: ВАЛИДАЦИЯ И ПРАВИЛА ===
+with tab_validation:
+    if val_report is None:
+        st.info("Файл data/output/validation_report.json не найден. Запустите src/04_validate.py.")
+    else:
+        summary = val_report.get("summary", {})
+        is_valid = bool(val_report.get("valid", False))
+        if is_valid:
+            st.success("Все проверки offer_rules.json пройдены. Файл submission.csv готов к сдаче.")
+        else:
+            st.error("Обнаружены нарушения правил offer_rules.json.")
+
+        v1, v2, v3 = st.columns(3)
+        v1.metric("Строк в submission.csv", f"{summary.get('rows_count', 0):,}")
+        v2.metric("Охвачено клиентов", f"{summary.get('unique_users', 0):,}")
+        v3.metric(
+            "Использование официального бюджета",
+            f"{summary.get('budget_utilization_pct', 0):.2f}%",
+            f"{summary.get('budget_used_rub', 0):,.2f} / {summary.get('budget_limit_rub', 0):,.2f} ₽",
         )
 
-        with st.expander("Показать все 27 метрик из segments_profile.csv"):
-            st.dataframe(filtered_profiles, use_container_width=True, hide_index=True)
+        checks_df = pd.DataFrame(val_report.get("checks", []))
+        if not checks_df.empty:
+            st.dataframe(checks_df, use_container_width=True, hide_index=True)
