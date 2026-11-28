@@ -1,0 +1,19 @@
+{
+  "official_budget_rub": 383128.15,
+  "official_budget_rub_exact": 383128.15308749996,
+  "official_organic_3m_spend_rub": 153251261.23,
+  "clean_budget_rub": 375286.06,
+  "clean_budget_rub_exact": 375286.06314375007,
+  "clean_organic_3m_spend_rub": 150114425.26,
+  "budget_diff_clean_minus_official_rub": -7842.09,
+  "budget_share": 0.0025,
+  "evaluation_horizon_months": 3,
+  "row_stats": {
+    "raw_rows": 2959621,
+    "removed_error_rows": 47092,
+    "clean_total_rows": 2912529,
+    "clean_purchases": 2769814,
+    "clean_refunds": 140368,
+    "clean_zero_amount": 2347
+  }
+}

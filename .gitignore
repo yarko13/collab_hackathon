@@ -1,0 +1,10 @@
+# Default ignored files
+/shelf/
+/workspace.xml
+/data/raw/transactions.csv
+.idea/
+.venv/
+__pycache__/
+data/raw/transactions.csv
+data/processed/*.parquet
+*.parquet

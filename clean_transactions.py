@@ -6,8 +6,27 @@ import numpy as np
 import pandas as pd
 
 BASE_DIR = Path(__file__).resolve().parent
-OUT_DIR = BASE_DIR / "processed"
-OUT_DIR.mkdir(exist_ok=True)
+DATA_DIR = BASE_DIR / "data"
+RAW_DIR = DATA_DIR / "raw"
+OUT_DIR = DATA_DIR / "processed"
+OUT_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def find_offer_rules() -> Path:
+    """Ищет offer_rules.json в data/, data/raw/ и остальных подпапках проекта."""
+    candidates = [
+        DATA_DIR / "offer_rules.json",
+        RAW_DIR / "offer_rules.json",
+        BASE_DIR / "offer_rules.json",
+        *BASE_DIR.rglob("offer_rules.json"),
+    ]
+    for path in candidates:
+        if path.is_file():
+            return path
+    raise FileNotFoundError(
+        f"Файл offer_rules.json не найден внутри {BASE_DIR}. "
+        f"Скопируйте его в {RAW_DIR} или {DATA_DIR}."
+    )
 
 
 def safe_downcast_int(s: pd.Series) -> pd.Series:
@@ -26,8 +45,11 @@ def main():
     t_start = time.perf_counter()
 
     # 1. Чтение справочников (read-only) и сырых транзакций
-    rules = json.loads((BASE_DIR / "offer_rules.json").read_text(encoding="utf-8"))
-    cats = pd.read_csv(BASE_DIR / "categories.csv", sep=";")
+    rules_path = find_offer_rules()
+    tx_path = RAW_DIR / "transactions.csv"
+
+    rules = json.loads(rules_path.read_text(encoding="utf-8"))
+    cats = pd.read_csv(RAW_DIR / "categories.csv", sep=";")
     cats["name"] = cats["name"].astype(str).str.strip()
     cats["slug"] = cats["slug"].astype(str).str.strip()
 
@@ -35,9 +57,9 @@ def main():
     share = float(rules["budget_share_of_organic_spend"])
     horizon = int(rules["evaluation_horizon_months"])
 
-    print("1/5 Загрузка transactions.csv...")
+    print(f"1/5 Загрузка {tx_path}...")
     tx = pd.read_csv(
-        BASE_DIR / "transactions.csv",
+        tx_path,
         sep=";",
         dtype={"ts": "string", "error": "string"},
         low_memory=False,
@@ -162,7 +184,7 @@ def main():
     _ = pd.read_parquet(clean_path)
     read_sec = time.perf_counter() - t_read
 
-    csv_mb = (BASE_DIR / "transactions.csv").stat().st_size / (1024 ** 2)
+    csv_mb = tx_path.stat().st_size / (1024 ** 2)
     pq_mb = clean_path.stat().st_size / (1024 ** 2)
 
     print("\n================ ГОТОВО ================")
