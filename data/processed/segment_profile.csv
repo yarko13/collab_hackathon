@@ -1,0 +1,5 @@
+segment_id;users_count;monthly_spend_mean;tx_per_month;avg_check;income_rub_year;spend_to_income;online_share;cat_diversity;age_at_window_end;has_car;children_under18;has_credit_card;is_salary_client;users_share_pct
+0;749;0.0;0.0;0.0;762000.0;0.0;0.0;0.0;43.0;1.0;0.0;1.0;1.0;48.8
+1;45;24737.13333333333;84.75;338.4726153846154;624800.0;0.5939108394730966;0.08007448789571694;21.0;45.0;1.0;0.0;1.0;0.0;2.9
+2;426;0.0;0.0;0.0;416850.0;0.0;0.0;0.0;65.0;0.0;0.0;1.0;0.0;27.8
+3;315;0.0;0.0;0.0;1156800.0;0.0;0.0;0.0;39.0;1.0;2.0;1.0;1.0;20.5
