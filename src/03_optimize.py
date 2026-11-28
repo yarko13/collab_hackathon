@@ -222,10 +222,11 @@ def optimize_mckp_v3(
     rules: dict,
     budget_limit: float,
     objective: str = "turnover",
+    min_total_profit: float = -30000.0,
 ) -> pd.DataFrame:
     """
     Оптимизатор ставок по сегментам с фокусом на рост совершаемых покупок (delta_turnover)
-    в рамках лимита бюджета (без ограничения на неотрицательную прибыль).
+    в рамках лимита бюджета и контролируемого порога прибыли (score > 0 и total_profit >= min_total_profit).
 
     Режимы objective:
       - 'turnover' (по умолчанию): максимизирует прирост покупок delta_turnover (₽).
@@ -263,8 +264,8 @@ def optimize_mckp_v3(
     df["segment"] = df["segment_id"].map(seg_names).fillna("Сегмент " + df["segment_id"].astype(str))
     df["category"] = df["name"]
 
-    # Оставляем все варианты с положительным приростом покупок в рамках бюджета (прибыль может уходить в минус)
-    df = df[(df["delta_turnover"] > 0) & (df["budget_cost"] > 0)].copy()
+    # Золотая середина: отсекаем токсичные ставки (score <= 0), но оставляем максимум для роста покупок
+    df = df[(df["delta_turnover"] > 0) & (df["score"] > 0) & (df["budget_cost"] > 0)].copy()
 
     # Для каждой пары (segment_id, category_id) строим Парето-цепочку по (budget_cost, target_col)
     pair_chains: dict[tuple[int, int], list[dict]] = {}
@@ -290,6 +291,7 @@ def optimize_mckp_v3(
     chosen: dict[tuple[int, int], int] = {}
     cats_per_seg: dict[int, int] = {}
     used_budget = 0.0
+    used_profit = 0.0
 
     for item in start_cands:
         seg_id = int(item["segment_id"])
@@ -298,13 +300,16 @@ def optimize_mckp_v3(
             continue
         if used_budget + item["budget_cost"] > budget_limit:
             continue
+        if used_profit + item["expected_profit"] < min_total_profit:
+            continue
         chosen[(seg_id, cat_id)] = 0
         cats_per_seg[seg_id] = cats_per_seg.get(seg_id, 0) + 1
         used_budget += item["budget_cost"]
+        used_profit += item["expected_profit"]
 
     def upgrade_rates_loop() -> bool:
-        """Повышает ставки в выбранных категориях, пока растёт целевая метрика и есть бюджет."""
-        nonlocal used_budget
+        """Повышает ставки в выбранных категориях, пока растёт целевая метрика и соблюдаются лимиты."""
+        nonlocal used_budget, used_profit
         any_upgraded = False
         while True:
             best_upgrade = None
@@ -316,28 +321,32 @@ def optimize_mckp_v3(
                     cur = chain[idx]
                     nxt = chain[nxt_idx]
                     d_budget = nxt["budget_cost"] - cur["budget_cost"]
+                    d_profit = nxt["expected_profit"] - cur["expected_profit"]
                     d_val = nxt[target_col] - cur[target_col]
                     if d_budget <= 0 or d_val <= 0:
                         continue
                     if used_budget + d_budget > budget_limit:
                         continue
+                    if used_profit + d_profit < min_total_profit:
+                        continue
                     marginal = d_val / d_budget
                     if marginal > best_marginal:
                         best_marginal = marginal
-                        best_upgrade = (key, nxt_idx, d_budget)
+                        best_upgrade = (key, nxt_idx, d_budget, d_profit)
 
             if best_upgrade is None:
                 break
-            key, nxt_idx, d_budget = best_upgrade
+            key, nxt_idx, d_budget, d_profit = best_upgrade
             chosen[key] = nxt_idx
             used_budget += d_budget
+            used_profit += d_profit
             any_upgraded = True
         return any_upgraded
 
     # Шаг 2: Апгрейд ставок внутри выбранных категорий
     upgrade_rates_loop()
 
-    # Шаг 3: Локальный поиск (замены категорий ради большего прироста покупок в рамках бюджета)
+    # Шаг 3: Локальный поиск (замены категорий ради большего прироста покупок в рамках бюджета и порога прибыли)
     for _ in range(100):
         best_swap = None
         best_gain = 1e-6
@@ -347,6 +356,7 @@ def optimize_mckp_v3(
             old_item = pair_chains[old_key][chosen[old_key]]
             old_seg = old_key[0]
             rem_budget = budget_limit - (used_budget - old_item["budget_cost"])
+            base_profit_without_old = used_profit - old_item["expected_profit"]
 
             for new_key, chain in pair_chains.items():
                 if new_key in chosen:
@@ -358,18 +368,29 @@ def optimize_mckp_v3(
                 for new_idx, cand in enumerate(chain):
                     if cand["budget_cost"] > rem_budget:
                         continue
+                    if base_profit_without_old + cand["expected_profit"] < min_total_profit:
+                        continue
                     gain = cand[target_col] - old_item[target_col]
                     if gain > best_gain:
                         best_gain = gain
-                        best_swap = (old_key, new_key, new_idx, old_item["budget_cost"], cand["budget_cost"])
+                        best_swap = (
+                            old_key,
+                            new_key,
+                            new_idx,
+                            old_item["budget_cost"],
+                            cand["budget_cost"],
+                            old_item["expected_profit"],
+                            cand["expected_profit"],
+                        )
 
         if best_swap is not None:
-            old_key, new_key, new_idx, old_cost, new_cost = best_swap
+            old_key, new_key, new_idx, old_cost, new_cost, old_prof, new_prof = best_swap
             del chosen[old_key]
             cats_per_seg[old_key[0]] -= 1
             chosen[new_key] = new_idx
             cats_per_seg[new_key[0]] = cats_per_seg.get(new_key[0], 0) + 1
             used_budget = used_budget - old_cost + new_cost
+            used_profit = used_profit - old_prof + new_prof
             upgrade_rates_loop()
             continue
 
@@ -411,6 +432,12 @@ def parse_args() -> argparse.Namespace:
         choices=("turnover", "profit", "score"),
         default="turnover",
         help="Целевая функция: turnover (рост покупок, по умолчанию), profit (прибыль банка) или score",
+    )
+    parser.add_argument(
+        "--min-profit",
+        type=float,
+        default=-30000.0,
+        help="Нижний порог суммарной чистой прибыли банка в рублях (по умолчанию -30000)",
     )
     return parser.parse_args()
 
@@ -462,8 +489,15 @@ def main() -> None:
     uplift_df, model_name = fit_ml_uplift(segments_df, s0_df, offers_df, categories_df, rules)
     print(f"Модель: {model_name} | Оценено вариантов: {len(uplift_df)}")
 
-    print(f"\nОптимизация v3 (цель={args.objective}, лимит={safe_budget:,.2f} ₽):")
-    dash_v3 = optimize_mckp_v3(uplift_df, segments_df, rules, safe_budget, objective=args.objective)
+    print(f"\nОптимизация v3 (цель={args.objective}, порог прибыли >= {args.min_profit:,.0f} ₽, лимит={safe_budget:,.2f} ₽):")
+    dash_v3 = optimize_mckp_v3(
+        uplift_df,
+        segments_df,
+        rules,
+        safe_budget,
+        objective=args.objective,
+        min_total_profit=args.min_profit,
+    )
 
     dash_path = OUT_DIR / "dashboard_data.csv"
     dash_v3.to_csv(dash_path, index=False, encoding="utf-8-sig")
