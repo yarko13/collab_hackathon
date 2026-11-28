@@ -24,6 +24,7 @@ def find_project_root() -> Path:
 
 BASE_DIR = find_project_root()
 RAW_DIR = BASE_DIR / "data" / "raw"
+CLEAN_DIR = BASE_DIR / "data" / "clean"
 PROC_DIR = BASE_DIR / "data" / "processed"
 OUT_DIR = BASE_DIR / "data" / "output"
 
@@ -38,27 +39,73 @@ def read_csv_auto(path: Path) -> pd.DataFrame:
     return pd.read_csv(path, sep=sep)
 
 
+def first_existing(paths: list[Path], label: str) -> Path:
+    for p in paths:
+        if p.exists() and p.stat().st_size > 0:
+            return p
+    checked = "\n  - ".join(str(p) for p in paths)
+    raise FileNotFoundError(f"Не найден непустой файл ({label}). Проверены пути:\n  - {checked}")
+
+
+def load_offers_log() -> pd.DataFrame:
+    """Загружает очищенный offers_log (parquet) или сырой offers_log.csv."""
+    path = first_existing(
+        [
+            CLEAN_DIR / "offers_log.parquet",
+            PROC_DIR / "offers_clean.parquet",
+            RAW_DIR / "offers_log.csv",
+        ],
+        "offers_log",
+    )
+    df = pd.read_parquet(path) if path.suffix == ".parquet" else read_csv_auto(path)
+    if "month" not in df.columns:
+        for alt in ("ym", "year_month"):
+            if alt in df.columns:
+                df = df.rename(columns={alt: "month"})
+                break
+    df = df[["user_id", "month", "category_id", "rate_pct"]].dropna().copy()
+    df["user_id"] = df["user_id"].astype(int)
+    df["category_id"] = df["category_id"].astype(int)
+    df["month"] = df["month"].astype(str).str.slice(0, 7)
+    df["rate_pct"] = pd.to_numeric(df["rate_pct"], errors="coerce").fillna(0).astype(int)
+    return df
+
+
 def load_monthly_2025(campaign_months: list[str]) -> pd.DataFrame:
+    """Загружает помесячные траты 2025 года из готовой витрины или очищенных транзакций."""
     agg_path = PROC_DIR / "monthly_user_cat_agg.parquet"
-    if agg_path.exists():
+    if agg_path.exists() and agg_path.stat().st_size > 0:
         df = pd.read_parquet(agg_path)
-        month_col = next((c for c in ("year_month", "month") if c in df.columns), None)
+        month_col = next((c for c in ("ym", "year_month", "month") if c in df.columns), None)
         spend_col = next((c for c in ("spend_rub", "amount_rub", "spend") if c in df.columns), None)
         if month_col and spend_col:
             out = df[["user_id", "category_id", month_col, spend_col]].copy()
             out.columns = ["user_id", "category_id", "month", "spend_2025"]
-            out["month"] = out["month"].astype(str)
+            out["month"] = out["month"].astype(str).str.slice(0, 7)
             out = out[out["month"].isin(campaign_months)].copy()
             out["user_id"] = out["user_id"].astype(int)
             out["category_id"] = out["category_id"].astype(int)
             out["spend_2025"] = pd.to_numeric(out["spend_2025"], errors="coerce").fillna(0.0)
             return out.groupby(["user_id", "category_id", "month"], as_index=False)["spend_2025"].sum()
 
-    tx_path = PROC_DIR / "transactions_purchases.parquet"
-    if not tx_path.exists():
-        tx_path = PROC_DIR / "transactions_clean.parquet"
-    tx = pd.read_parquet(tx_path, columns=["user_id", "category_id", "year_month", "amount_rub"])
-    tx["month"] = tx["year_month"].astype(str)
+    tx_path = first_existing(
+        [
+            CLEAN_DIR / "transactions.parquet",
+            PROC_DIR / "transactions_purchases.parquet",
+            PROC_DIR / "transactions_clean.parquet",
+        ],
+        "очищенные транзакции",
+    )
+    import pyarrow.parquet as pq
+
+    avail = pq.read_schema(tx_path).names
+    time_col = "year_month" if "year_month" in avail else "ts"
+    tx = pd.read_parquet(tx_path, columns=["user_id", "category_id", time_col, "amount_rub"])
+    if time_col == "ts":
+        tx["month"] = pd.to_datetime(tx["ts"], errors="coerce").dt.strftime("%Y-%m")
+    else:
+        tx["month"] = tx[time_col].astype(str).str.slice(0, 7)
+
     tx = tx[(tx["month"].isin(campaign_months)) & (tx["amount_rub"] > 0)].copy()
     tx["user_id"] = tx["user_id"].astype(int)
     tx["category_id"] = tx["category_id"].astype(int)
@@ -93,13 +140,7 @@ def fit_ml_uplift(
     panel = panel.merge(monthly_2025, on=["user_id", "category_id", "month"], how="left")
     panel["spend_2025"] = panel["spend_2025"].fillna(0.0)
 
-    off = offers_df[["user_id", "month", "category_id", "rate_pct"]].copy()
-    off["user_id"] = off["user_id"].astype(int)
-    off["category_id"] = off["category_id"].astype(int)
-    off["month"] = off["month"].astype(str)
-    off["rate_pct"] = off["rate_pct"].astype(int)
-    off = off.groupby(["user_id", "category_id", "month"], as_index=False)["rate_pct"].max()
-
+    off = offers_df.groupby(["user_id", "category_id", "month"], as_index=False)["rate_pct"].max()
     panel = panel.merge(off, on=["user_id", "category_id", "month"], how="left")
     panel["rate_pct"] = panel["rate_pct"].fillna(0).astype(int)
     panel = panel.merge(elig_cats[["category_id", "m_c", "r_max_pct"]], on="category_id", how="left")
@@ -180,6 +221,16 @@ def optimize_mckp_v2(
     rules: dict,
     budget_limit: float,
 ) -> pd.DataFrame:
+    """
+    Оптимизатор ставок по сегментам под целевую метрику Score:
+      Score = m_c * delta_turnover - (1 - lambda) * client_cashback
+    Ограничения: до max_cats (3) категорий на сегмент, суммарный номинальный бюджет <= budget_limit.
+    Алгоритм:
+      1) Фильтрация кандидатов по целевой метрике score > 0 (а не expected_profit > 0).
+      2) Жадный старт по score / budget_cost + апгрейды ставок.
+      3) Локальный поиск (замены категорий и доапгрейды ставок), чтобы задействовать
+         свободный бюджет в пользу более высокого абсолютного Score.
+    """
     horizon = float(rules.get("evaluation_horizon_months", 3))
     max_cats = int(rules.get("max_categories_per_client_month", 3))
     lam = float(rules.get("lambda_client_value_weight", 0.3))
@@ -201,8 +252,10 @@ def optimize_mckp_v2(
     df["segment"] = df["segment_id"].map(seg_names).fillna("Сегмент " + df["segment_id"].astype(str))
     df["category"] = df["name"]
 
-    df = df[(df["expected_profit"] > 0) & (df["budget_cost"] > 0)].copy()
+    # ИСПРАВЛЕНИЕ 1: фильтруем по целевой метрике score > 0 (учитывает lambda = 0.3)
+    df = df[(df["score"] > 0) & (df["budget_cost"] > 0)].copy()
 
+    # Для каждой пары (segment_id, category_id) строим Парето-цепочку по (budget_cost, score)
     pair_chains: dict[tuple[int, int], list[dict]] = {}
     for (seg_id, cat_id), grp in df.groupby(["segment_id", "category_id"]):
         grp = grp.sort_values("budget_cost")
@@ -211,10 +264,11 @@ def optimize_mckp_v2(
         for _, r in grp.iterrows():
             if r["score"] > best_score:
                 chain.append(r.to_dict())
-                best_score = r["score"]
+                best_score = float(r["score"])
         if chain:
             pair_chains[(int(seg_id), int(cat_id))] = chain
 
+    # Шаг 1: Жадный старт по отдаче на рубль (score / budget_cost)
     start_cands = []
     for key, chain in pair_chains.items():
         item = dict(chain[0])
@@ -237,46 +291,113 @@ def optimize_mckp_v2(
         cats_per_seg[seg_id] = cats_per_seg.get(seg_id, 0) + 1
         used_budget += item["budget_cost"]
 
-    while True:
-        best_upgrade = None
-        best_marginal = 0.0
+    def upgrade_rates_loop() -> bool:
+        """Повышает ставки уже выбранных категорий, пока есть бюджет и растёт Score."""
+        nonlocal used_budget
+        any_upgraded = False
+        while True:
+            best_upgrade = None
+            best_marginal = 0.0
 
-        for key, idx in chosen.items():
-            chain = pair_chains[key]
-            if idx + 1 >= len(chain):
-                continue
-            cur = chain[idx]
-            nxt = chain[idx + 1]
-            d_budget = nxt["budget_cost"] - cur["budget_cost"]
-            d_score = nxt["score"] - cur["score"]
-            if d_budget <= 0 or d_score <= 0:
-                continue
-            if used_budget + d_budget > budget_limit:
-                continue
-            marginal = d_score / d_budget
-            if marginal > best_marginal:
-                best_marginal = marginal
-                best_upgrade = (key, idx + 1, d_budget)
+            for key, idx in chosen.items():
+                chain = pair_chains[key]
+                for nxt_idx in range(idx + 1, len(chain)):
+                    cur = chain[idx]
+                    nxt = chain[nxt_idx]
+                    d_budget = nxt["budget_cost"] - cur["budget_cost"]
+                    d_score = nxt["score"] - cur["score"]
+                    if d_budget <= 0 or d_score <= 0:
+                        continue
+                    if used_budget + d_budget > budget_limit:
+                        continue
+                    marginal = d_score / d_budget
+                    if marginal > best_marginal:
+                        best_marginal = marginal
+                        best_upgrade = (key, nxt_idx, d_budget)
 
-        if best_upgrade is None:
+            if best_upgrade is None:
+                break
+            key, nxt_idx, d_budget = best_upgrade
+            chosen[key] = nxt_idx
+            used_budget += d_budget
+            any_upgraded = True
+        return any_upgraded
+
+    # Шаг 2: Первый проход апгрейда ставок
+    upgrade_rates_loop()
+
+    # ИСПРАВЛЕНИЕ 2: Локальный поиск — заменяем «мелкие» категории на более доходные по абсолютному Score,
+    # пока свободный бюджет позволяет увеличить итоговый Score
+    for _ in range(100):
+        best_swap = None
+        best_gain = 1e-6
+
+        current_keys = list(chosen.keys())
+        for old_key in current_keys:
+            old_item = pair_chains[old_key][chosen[old_key]]
+            old_seg = old_key[0]
+            rem_budget = budget_limit - (used_budget - old_item["budget_cost"])
+
+            for new_key, chain in pair_chains.items():
+                if new_key in chosen:
+                    continue
+                new_seg = new_key[0]
+                if new_seg != old_seg and cats_per_seg.get(new_seg, 0) >= max_cats:
+                    continue
+
+                for new_idx, cand in enumerate(chain):
+                    if cand["budget_cost"] > rem_budget:
+                        continue
+                    gain = cand["score"] - old_item["score"]
+                    if gain > best_gain:
+                        best_gain = gain
+                        best_swap = (old_key, new_key, new_idx, old_item["budget_cost"], cand["budget_cost"])
+
+        if best_swap is not None:
+            old_key, new_key, new_idx, old_cost, new_cost = best_swap
+            del chosen[old_key]
+            cats_per_seg[old_key[0]] -= 1
+            chosen[new_key] = new_idx
+            cats_per_seg[new_key[0]] = cats_per_seg.get(new_key[0], 0) + 1
+            used_budget = used_budget - old_cost + new_cost
+            upgrade_rates_loop()
+            continue
+
+        if not upgrade_rates_loop():
             break
-        key, nxt_idx, d_budget = best_upgrade
-        chosen[key] = nxt_idx
-        used_budget += d_budget
 
     rows = [pair_chains[key][idx] for key, idx in chosen.items()]
     res = pd.DataFrame(rows)
     res["budget_cost"] = res["budget_cost"].round(2)
     res["expected_profit"] = res["expected_profit"].round(2)
-    res = res.sort_values(["segment_id", "expected_profit"], ascending=[True, False]).reset_index(drop=True)
-    return res[["segment_id", "segment", "category_id", "category", "rate_pct", "budget_cost", "expected_profit"]]
+    res["score"] = res["score"].round(2)
+    res["uplift_pct"] = (res["uplift"] * 100.0).round(2)
+    res = res.sort_values(["segment_id", "score"], ascending=[True, False]).reset_index(drop=True)
+    return res[
+        [
+            "segment_id",
+            "segment",
+            "category_id",
+            "category",
+            "rate_pct",
+            "budget_cost",
+            "expected_profit",
+            "score",
+            "uplift_pct",
+        ]
+    ]
 
 
 def main() -> None:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     rules = json.loads((RAW_DIR / "offer_rules.json").read_text(encoding="utf-8"))
-    budget_summary = json.loads((PROC_DIR / "budget_summary.json").read_text(encoding="utf-8"))
-    safe_budget = float(budget_summary.get("clean_budget_rub", budget_summary["official_budget_rub"]))
+    budget_summary_path = first_existing(
+        [CLEAN_DIR / "budget_summary.json", PROC_DIR / "budget_summary.json"],
+        "budget_summary.json",
+    )
+    budget_summary = json.loads(budget_summary_path.read_text(encoding="utf-8"))
+    # Безопасный лимит (clean_budget_rub с запасом 0.1%, чтобы не вылететь из-за округления)
+    safe_budget = float(budget_summary.get("clean_budget_rub", budget_summary["official_budget_rub"])) * 0.999
 
     categories_df = read_csv_auto(RAW_DIR / "categories.csv")
     categories_df["category_id"] = categories_df["category_id"].astype(int)
@@ -285,8 +406,13 @@ def main() -> None:
     categories_df["m_c"] = pd.to_numeric(categories_df["m_c"], errors="coerce").fillna(0.0)
     categories_df["name"] = categories_df["name"].astype(str).str.strip()
 
-    offers_df = read_csv_auto(RAW_DIR / "offers_log.csv")
-    s0_df = pd.read_parquet(PROC_DIR / "s0_official.parquet")
+    offers_df = load_offers_log()
+
+    s0_path = first_existing(
+        [CLEAN_DIR / "s0_official.parquet", PROC_DIR / "s0_official.parquet"],
+        "s0_official.parquet",
+    )
+    s0_df = pd.read_parquet(s0_path)
     if "s0_monthly" in s0_df.columns and "s0" not in s0_df.columns:
         s0_df = s0_df.rename(columns={"s0_monthly": "s0"})
     s0_df["user_id"] = s0_df["user_id"].astype(int)
@@ -308,11 +434,11 @@ def main() -> None:
     uplift_df, model_name = fit_ml_uplift(segments_df, s0_df, offers_df, categories_df, rules)
     print(f"Модель: {model_name} | Оценено вариантов: {len(uplift_df)}")
 
-    print("\n=== Оптимизация v2 (MCKP + бизнес-правки Аналитика) ===")
+    print(f"\n=== Оптимизация v2 (MCKP + Local Search, лимит={safe_budget:,.2f} ₽) ===")
     dash_v2 = optimize_mckp_v2(uplift_df, segments_df, rules, safe_budget)
 
     dash_path = OUT_DIR / "dashboard_data.csv"
-    dash_v2.to_csv(dash_path, index=False, encoding="utf-8")
+    dash_v2.to_csv(dash_path, index=False, encoding="utf-8-sig")
 
     sub_df = (
         segments_df[["user_id", "segment_id"]]
@@ -326,20 +452,23 @@ def main() -> None:
 
     b_v2 = float(dash_v2["budget_cost"].sum())
     p_v2 = float(dash_v2["expected_profit"].sum())
-    roi_v2 = (p_v2 / b_v2 * 100.0) if b_v2 > 0 else 0.0
+    s_v2 = float(dash_v2["score"].sum())
+    roi_v2 = (s_v2 / b_v2 * 100.0) if b_v2 > 0 else 0.0
 
     metrics_cmp = pd.DataFrame([
         {
             "version": "Baseline v1",
             "budget_cost": BASELINE_V1_BUDGET,
             "expected_profit": BASELINE_V1_PROFIT,
-            "roi_pct": round(BASELINE_V1_PROFIT / BASELINE_V1_BUDGET * 100.0, 2),
+            "expected_score": BASELINE_V1_PROFIT,
+            "budget_util_pct": round(BASELINE_V1_BUDGET / safe_budget * 100.0, 2),
         },
         {
             "version": f"ML v2 ({model_name})",
             "budget_cost": round(b_v2, 2),
             "expected_profit": round(p_v2, 2),
-            "roi_pct": round(roi_v2, 2),
+            "expected_score": round(s_v2, 2),
+            "budget_util_pct": round(b_v2 / safe_budget * 100.0, 2),
         },
     ])
     metrics_cmp.to_csv(OUT_DIR / "model_comparison.csv", index=False)
@@ -347,9 +476,10 @@ def main() -> None:
     print(f"\n[OK] Сохранено: {dash_path} ({len(dash_v2)} строк)")
     print(f"[OK] Сохранено: {sub_path} ({len(sub_df):,} строк, sep=';')")
     print(f"[OK] Сохранено: {OUT_DIR / 'model_comparison.csv'}")
-    print("\n=== (Baseline v1 -> ML v2) ===")
+    print("\n=== Сравнение (Baseline v1 -> ML v2) ===")
     print(metrics_cmp.to_string(index=False))
-    print(f"Прирост прибыли: +{p_v2 - BASELINE_V1_PROFIT:,.2f} ₽ (+{(p_v2 / BASELINE_V1_PROFIT - 1) * 100:.1f}%)\n")
+    print(f"\nИтоговый расход бюджета: {b_v2:,.2f} ₽ / {safe_budget:,.2f} ₽ ({b_v2 / safe_budget * 100:.1f}%)")
+    print(f"Ожидаемый Score (с lambda=0.3): {s_v2:,.2f} ₽ | Чистая прибыль: {p_v2:,.2f} ₽\n")
     print(dash_v2.to_string(index=False))
 
 

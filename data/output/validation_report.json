@@ -49,7 +49,7 @@
     {
       "check": "budget_limit",
       "status": "PASS",
-      "details": "Расход: 84,848.39 ₽ / лимит: 383,128.15 ₽ (22.15%)"
+      "details": "Расход: 374,499.11 ₽ / лимит: 383,128.15 ₽ (97.75%)"
     }
   ],
   "summary": {
@@ -58,8 +58,8 @@
     "unique_categories": 5,
     "organic_3m_eligible_rub": 153251261.23,
     "budget_limit_rub": 383128.15,
-    "budget_used_rub": 84848.39,
-    "budget_utilization_pct": 22.15
+    "budget_used_rub": 374499.11,
+    "budget_utilization_pct": 97.75
   },
   "meta": {
     "s0_source": "prebuilt:data\\processed\\s0_official.parquet",

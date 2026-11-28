@@ -1,3 +1,3 @@
-version,budget_cost,expected_profit,roi_pct
-Baseline v1,84848.39,81107.32,95.59
-ML v2 (HistGradientBoosting (sklearn)),111417.76,40723.89,36.55
+version,budget_cost,expected_profit,expected_score,budget_util_pct
+Baseline v1,84848.39,81107.32,81107.32,22.63
+ML v2 (HistGradientBoosting (sklearn)),374499.11,-25307.6,165892.35,99.89
