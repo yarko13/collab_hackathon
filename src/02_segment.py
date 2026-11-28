@@ -515,10 +515,10 @@ def run_segmentation() -> None:
     }
     joblib.dump(model_artifact, OUTPUT_DIR / "segmentation_model.joblib")
 
-    print("\n=== ТОП-5 МОДЕЛЕЙ КЛАСТЕРИЗАЦИИ (сравнение методов) ===")
+    print("\nТОП-5 МОДЕЛЕЙ КЛАСТЕРИЗАЦИИ (сравнение методов):")
     print(metrics_df.head(5).to_string(index=False))
 
-    print("\n=== ИТОГОВЫЕ СЕГМЕНТЫ (data/output/segments_profile.csv) ===")
+    print("\nИТОГОВЫЕ СЕГМЕНТЫ (data/output/segments_profile.csv):")
     preview_cols = [
         "segment_id",
         "segment_name",

@@ -41,10 +41,10 @@ def read_csv_auto(path: Path) -> pd.DataFrame:
 
 def first_existing(paths: list[Path], label: str) -> Path:
     for p in paths:
-        if p.exists() and p.stat().st_size > 0:
+        if p.exists():
             return p
     checked = "\n  - ".join(str(p) for p in paths)
-    raise FileNotFoundError(f"Не найден непустой файл ({label}). Проверены пути:\n  - {checked}")
+    raise FileNotFoundError(f"Не найден файл ({label}). Проверены пути:\n  - {checked}")
 
 
 def load_offers_log() -> pd.DataFrame:
@@ -74,7 +74,7 @@ def load_offers_log() -> pd.DataFrame:
 def load_monthly_2025(campaign_months: list[str]) -> pd.DataFrame:
     """Загружает помесячные траты 2025 года из готовой витрины или очищенных транзакций."""
     agg_path = PROC_DIR / "monthly_user_cat_agg.parquet"
-    if agg_path.exists() and agg_path.stat().st_size > 0:
+    if agg_path.exists():
         df = pd.read_parquet(agg_path)
         month_col = next((c for c in ("ym", "year_month", "month") if c in df.columns), None)
         spend_col = next((c for c in ("spend_rub", "amount_rub", "spend") if c in df.columns), None)
@@ -252,8 +252,8 @@ def optimize_mckp_v2(
     df["segment"] = df["segment_id"].map(seg_names).fillna("Сегмент " + df["segment_id"].astype(str))
     df["category"] = df["name"]
 
-    # ИСПРАВЛЕНИЕ 1: фильтруем по целевой метрике score > 0 (учитывает lambda = 0.3)
-    df = df[(df["score"] > 0) & (df["budget_cost"] > 0)].copy()
+    # ИСПРАВЛЕНИЕ 1: строго положительная прибыль банка + положительный Score
+    df = df[(df["expected_profit"] > 0) & (df["score"] > 0) & (df["budget_cost"] > 0)].copy()
 
     # Для каждой пары (segment_id, category_id) строим Парето-цепочку по (budget_cost, score)
     pair_chains: dict[tuple[int, int], list[dict]] = {}
@@ -430,11 +430,11 @@ def main() -> None:
     )
     segments_df = segments_df.drop_duplicates("user_id").reset_index(drop=True)
 
-    print("=== Обучение ML-модели отклика 2025 ===")
+    print("Обучение ML-модели отклика 2025:")
     uplift_df, model_name = fit_ml_uplift(segments_df, s0_df, offers_df, categories_df, rules)
     print(f"Модель: {model_name} | Оценено вариантов: {len(uplift_df)}")
 
-    print(f"\n=== Оптимизация v2 (MCKP + Local Search, лимит={safe_budget:,.2f} ₽) ===")
+    print(f"\nОптимизация v2 (MCKP + Local Search, лимит={safe_budget:,.2f} ₽):")
     dash_v2 = optimize_mckp_v2(uplift_df, segments_df, rules, safe_budget)
 
     dash_path = OUT_DIR / "dashboard_data.csv"
@@ -476,7 +476,7 @@ def main() -> None:
     print(f"\n[OK] Сохранено: {dash_path} ({len(dash_v2)} строк)")
     print(f"[OK] Сохранено: {sub_path} ({len(sub_df):,} строк, sep=';')")
     print(f"[OK] Сохранено: {OUT_DIR / 'model_comparison.csv'}")
-    print("\n=== Сравнение (Baseline v1 -> ML v2) ===")
+    print("\nСравнение (Baseline v1 -> ML v2):")
     print(metrics_cmp.to_string(index=False))
     print(f"\nИтоговый расход бюджета: {b_v2:,.2f} ₽ / {safe_budget:,.2f} ₽ ({b_v2 / safe_budget * 100:.1f}%)")
     print(f"Ожидаемый Score (с lambda=0.3): {s_v2:,.2f} ₽ | Чистая прибыль: {p_v2:,.2f} ₽\n")

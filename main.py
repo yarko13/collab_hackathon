@@ -29,9 +29,8 @@ def run_step(title: str, script_path: Path, optional: bool = False) -> bool:
         print(f"[ERROR] Не найден обязательный скрипт: {script_path.relative_to(BASE_DIR)}")
         return False
 
-    print(f"\n{'=' * 65}")
+    print()
     print(f">>> {title} ({script_path.relative_to(BASE_DIR)})")
-    print(f"{'=' * 65}")
 
     t0 = time.perf_counter()
     result = subprocess.run([sys.executable, str(script_path)], cwd=str(BASE_DIR))
@@ -50,9 +49,8 @@ def print_final_summary() -> None:
     report_path = OUTPUT_DIR / "validation_report.json"
     sub_path = OUTPUT_DIR / "submission.csv"
 
-    print(f"\n{'#' * 65}")
+    print()
     print("  ПАЙПЛАЙН УСПЕШНО ЗАВЕРШЁН")
-    print(f"{'#' * 65}")
 
     if report_path.exists():
         report = json.loads(report_path.read_text(encoding="utf-8"))
@@ -68,7 +66,7 @@ def print_final_summary() -> None:
 
     if sub_path.exists():
         print(f"  Итоговый файл    : {sub_path.relative_to(BASE_DIR)}")
-    print(f"{'#' * 65}\n")
+    print()
 
 
 def parse_args() -> argparse.Namespace:

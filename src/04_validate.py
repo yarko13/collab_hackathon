@@ -330,11 +330,10 @@ def expand_and_validate(
 
 
 def print_report(report: dict[str, Any], title: str = "VALIDATION REPORT") -> None:
-    print(f"\n================ {title} ================")
+    print(f"\n{title}:")
     for item in report["checks"]:
         badge = {"PASS": "[OK]  ", "WARN": "[WARN]", "FAIL": "[FAIL]"}[item["status"]]
         print(f" {badge} {item['check']:<26} | {item['details']}")
-    print("=" * (len(title) + 34))
 
 
 def run_self_test() -> int:

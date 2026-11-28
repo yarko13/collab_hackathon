@@ -302,12 +302,11 @@ def clean_transactions_table() -> dict:
     print(f"[tx] Чистый бюджет (без error, для справки):  {budget_clean:,.2f} руб.")
     return budget_summary
 
-
 def main() -> None:
     t_start = time.perf_counter()
     clean_users_table()
     clean_transactions_table()
-    print("\n================ ГОТОВО ================")
+    print("\nГотово.")
     print(f"Общее время очистки: {time.perf_counter() - t_start:.2f} сек")
     print(f"Чистые файлы: {CLEAN_DIR / 'users.parquet'} и {CLEAN_DIR / 'transactions.parquet'}")
 
