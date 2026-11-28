@@ -96,7 +96,7 @@ def main():
         "purchase",
         np.where(tx["amount_rub"] < 0, "refund", "zero"),
     )
-    tx["is_refund"] = tx["amount_rub"] < 0
+    tx["is_return"] = tx["amount_rub"] < 0
     tx["spend_rub"] = np.where(tx["amount_rub"] > 0, tx["amount_rub"], 0.0)
     tx["refund_rub"] = np.where(tx["amount_rub"] < 0, -tx["amount_rub"], 0.0)
 
