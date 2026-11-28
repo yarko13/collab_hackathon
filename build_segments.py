@@ -30,14 +30,16 @@ def _read_csv_auto(path: Path) -> pd.DataFrame:
 
 
 def load_or_clean_users(raw_dir: Path, processed_dir: Path) -> pd.DataFrame:
-    """Берёт users.parquet от Ани, если уже есть; иначе чистит data/raw/users.csv."""
-    users_pq = processed_dir / "users.parquet"
-    if users_pq.exists():
-        print(f"[ETL] Загружен готовый {users_pq.name}")
-        df = pd.read_parquet(users_pq)
+    """Берёт users.parquet от Ани (data/clean или data/processed); иначе чистит data/raw/users.csv."""
+    for users_pq in (ROOT_DIR / "data" / "clean" / "users.parquet", processed_dir / "users.parquet"):
+        if users_pq.exists():
+            print(f"[ETL] Загружен готовый {users_pq.relative_to(ROOT_DIR)}")
+            df = pd.read_parquet(users_pq)
+            break
     else:
         print("[ETL] users.parquet не найден — чистим data/raw/users.csv")
         df = _read_csv_auto(raw_dir / "users.csv")
+
 
     g = df["gender"].astype(str).str.strip().str.lower()
     df["gender"] = g.map({"female": "Female", "f": "Female", "male": "Male", "m": "Male"}).fillna("Unknown")
