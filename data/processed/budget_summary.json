@@ -11,6 +11,10 @@
   "row_stats": {
     "raw_rows": 2959621,
     "removed_error_rows": 47092,
+    "error_rows_with_cashback": 952,
+    "removed_future_rows": 0,
+    "missing_category_id_restored": 0,
+    "non_online_missing_region": 0,
     "clean_total_rows": 2912529,
     "clean_purchases": 2769814,
     "clean_refunds": 140368,
