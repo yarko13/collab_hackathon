@@ -1,0 +1,70 @@
+{
+  "valid": true,
+  "checks": [
+    {
+      "check": "non_empty",
+      "status": "PASS",
+      "details": "Строк после разворота: 4,554"
+    },
+    {
+      "check": "schema_and_types",
+      "status": "PASS",
+      "details": "Пропусков: 0, целые ставки: True"
+    },
+    {
+      "check": "valid_users",
+      "status": "PASS",
+      "details": "Неизвестных user_id: 0"
+    },
+    {
+      "check": "no_duplicates",
+      "status": "PASS",
+      "details": "Дублей (user_id, category_id): 0"
+    },
+    {
+      "check": "max_categories_per_client",
+      "status": "PASS",
+      "details": "Макс. категорий у клиента: 3 (лимит 3, нарушителей: 0)"
+    },
+    {
+      "check": "segment_consistency",
+      "status": "PASS",
+      "details": "Сегментов с разными условиями внутри: 0"
+    },
+    {
+      "check": "only_eligible_categories",
+      "status": "PASS",
+      "details": "Неизвестных категорий: 0, с eligible != 1: 0"
+    },
+    {
+      "check": "allowed_rate_grid",
+      "status": "PASS",
+      "details": "Строк со ставкой вне [1, 2, 3, 5, 7, 10]: 0"
+    },
+    {
+      "check": "category_r_max_limit",
+      "status": "PASS",
+      "details": "Строк с превышением r_max_pct: 0"
+    },
+    {
+      "check": "budget_limit",
+      "status": "PASS",
+      "details": "Расход: 84,848.39 ₽ / лимит: 383,128.15 ₽ (22.15%)"
+    }
+  ],
+  "summary": {
+    "rows_count": 4554,
+    "unique_users": 1518,
+    "unique_categories": 5,
+    "organic_3m_eligible_rub": 153251261.23,
+    "budget_limit_rub": 383128.15,
+    "budget_used_rub": 84848.39,
+    "budget_utilization_pct": 22.15
+  },
+  "meta": {
+    "s0_source": "prebuilt:data\\processed\\s0_official.parquet",
+    "segments_source": "C:\\Study\\collab_hackathon\\data\\output\\segments.csv",
+    "offers_source": "C:\\Study\\collab_hackathon\\data\\output\\dashboard_data.csv",
+    "submission_path": "C:\\Study\\collab_hackathon\\data\\output\\submission.csv"
+  }
+}
